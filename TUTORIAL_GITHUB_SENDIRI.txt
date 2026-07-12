@@ -1,0 +1,72 @@
+TUTORIAL MENGUBAH REMOTE KE GITHUB SENDIRI
+==========================================
+
+I. PERSIAPAN
+------------
+- Pastikan sudah memiliki akun GitHub
+- Pastikan sudah login di GitHub
+- Buat repository baru di GitHub (kosong, tanpa README, .gitignore, atau license)
+
+
+II. LANGKAH MENGUBAH REMOTE
+---------------------------
+
+1. Cek remote repository saat ini
+   git remote -v
+   
+   Output akan menampilkan repository yang di clone (misal: origin https://github.com/username/original-repo.git)
+
+2. Hapus remote repository lama
+   git remote remove origin
+
+3. Tambahkan remote repository baru (GitHub Anda sendiri)
+   git remote add origin https://github.com/USERNAME_ANDA/NAMA_REPO_BARU.git
+   
+   Ganti USERNAME_ANDA dengan username GitHub Anda
+   Ganti NAMA_REPO_BARU dengan nama repository baru yang sudah dibuat di GitHub
+
+4. Verifikasi remote baru
+   git remote -v
+   
+   Harusnya sekarang menampilkan repository GitHub Anda sendiri
+
+
+III. PUSH KE GITHUB SENDIRI
+----------------------------
+
+1. Rename branch (opsional, jika ingin mengubah nama branch)
+   git branch -M main
+
+2. Push ke GitHub repository baru
+   git push -u origin main
+
+3. Masukkan username dan password/token GitHub saat diminta
+
+
+IV. CATATAN PENTING
+-------------------
+- Pastikan repository baru di GitHub dalam keadaan kosong (tanpa file apapun)
+- Jika repository baru sudah ada file, gunakan force push (hati-hati):
+  git push -u origin main --force
+
+- Untuk menggunakan SSH key (lebih aman):
+  git remote add origin git@github.com:USERNAME_ANDA/NAMA_REPO_BARU.git
+
+
+V. VERIFIKASI
+-------------
+1. Buka repository di GitHub
+2. Pastikan semua file sudah muncul di repository baru
+3. Cek commit history untuk memastikan semua history terbawa
+
+
+VI. TIPS TAMBAHAN
+-----------------
+- Untuk mengubah URL remote tanpa menghapus:
+  git remote set-url origin https://github.com/USERNAME_ANDA/NAMA_REPO_BARU.git
+
+- Untuk menambahkan remote tambahan (misal: upstream):
+  git remote add upstream https://github.com/USERNAME_ORIGINAL/REPO_ORIGINAL.git
+
+- Untuk melihat semua remote:
+  git remote -v

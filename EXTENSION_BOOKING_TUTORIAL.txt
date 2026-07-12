@@ -1,0 +1,911 @@
+================================================================================
+TUTORIAL LENGKAP SISTEM EXTENSION BOOKING
+================================================================================
+
+Tutorial ini menjelaskan step-by-step implementasi sistem extension booking
+yang memungkinkan user untuk memperpanjang booking kamar kos yang sudah ada.
+
+================================================================================
+OVERVIEW SISTEM
+================================================================================
+
+Fitur yang diimplementasikan:
+1. Extension booking dengan checkout-style layout
+2. Payment options: Down Payment (30%) atau Full Payment (100%)
+3. Dynamic price calculation berdasarkan duration
+4. Payment completion untuk down payment transactions
+5. Separate payment display untuk original dan extension bookings
+6. Flat structure untuk extensions (semua extension point ke original)
+7. Filament admin panel dengan badges untuk transaction types
+
+================================================================================
+STEP 1: DATABASE MIGRATION
+================================================================================
+
+Tambahkan kolom baru ke tabel transactions:
+
+File: database/migrations/xxxx_xx_xx_add_extension_fields_to_transactions_table.php
+
+```php
+public function up(): void
+{
+    Schema::table('transactions', function (Blueprint $table) {
+        $table->unsignedBigInteger('parent_transaction_id')->nullable()->after('id');
+        $table->boolean('is_extension')->default(false)->after('parent_transaction_id');
+        $table->foreign('parent_transaction_id')->references('id')->on('transactions')->onDelete('cascade');
+    });
+}
+
+public function down(): void
+{
+    Schema::table('transactions', function (Blueprint $table) {
+        $table->dropForeign(['parent_transaction_id']);
+        $table->dropColumn(['parent_transaction_id', 'is_extension']);
+    });
+}
+```
+
+Penjelasan:
+- parent_transaction_id: ID dari original transaction (null untuk original booking)
+- is_extension: Flag untuk menandai apakah transaction adalah extension
+- Foreign key ke transactions table untuk referensi parent
+
+================================================================================
+STEP 2: UPDATE TRANSACTION MODEL
+================================================================================
+
+File: app/Models/Transaction.php
+
+Tambahkan properties dan methods berikut:
+
+```php
+protected $fillable = [
+    // ... existing fields
+    'parent_transaction_id',
+    'is_extension',
+];
+
+// Relationship: Get original transaction (parent)
+public function parentTransaction()
+{
+    return $this->belongsTo(Transaction::class, 'parent_transaction_id');
+}
+
+// Relationship: Get all extensions (children)
+public function extensions()
+{
+    return $this->hasMany(Transaction::class, 'parent_transaction_id');
+}
+
+// Computed property: Total duration (excluding completion payments)
+public function getTotalDurationAttribute()
+{
+    if ($this->is_extension) {
+        // For extensions, return only extension duration
+        return $this->duration;
+    }
+    
+    // For original transactions, sum all extension durations
+    $totalDuration = $this->duration;
+    
+    $extensions = Transaction::where('parent_transaction_id', $this->id)
+        ->where('is_extension', true)
+        ->get();
+    
+    foreach ($extensions as $extension) {
+        // Skip completion payments (parent_transaction_id === id)
+        if ($extension->parent_transaction_id !== $extension->id) {
+            $totalDuration += $extension->duration;
+        }
+    }
+    
+    return $totalDuration;
+}
+
+// Check if transaction can be extended
+public function getCanBeExtendedAttribute()
+{
+    // Only allow extension for full payment transactions
+    if ($this->payment_method !== 'full_payment') {
+        return false;
+    }
+    
+    // Extensions cannot be extended further
+    if ($this->is_extension) {
+        return false;
+    }
+    
+    // Completion payments cannot be extended
+    if ($this->parent_transaction_id === $this->id) {
+        return false;
+    }
+    
+    return true;
+}
+
+// Skip room availability sync for extension transactions
+protected static function booted()
+{
+    static::creating(function ($transaction) {
+        // Skip room availability sync for extensions
+        if (session('skip_room_availability') || session('extension_data')) {
+            return;
+        }
+        
+        // Sync room availability for normal bookings
+        if (!$transaction->is_extension) {
+            $transaction->room->updateAvailability($transaction->start_date, $transaction->duration, false);
+        }
+    });
+}
+```
+
+Penjelasan:
+- parentTransaction(): Relationship untuk mendapatkan original transaction
+- extensions(): Relationship untuk mendapatkan semua extensions
+- getTotalDurationAttribute(): Hitung total duration (exclude completion payments)
+- getCanBeExtendedAttribute(): Cek apakah transaction bisa di-extend
+- booted(): Hook untuk skip room availability sync untuk extensions
+
+================================================================================
+STEP 3: UPDATE BOOKING CONTROLLER
+================================================================================
+
+File: app/Http/Controllers/BookingController.php
+
+A. Update extend() method untuk pass room price data:
+
+```php
+public function extend($code)
+{
+    $transaction = Transaction::where('code', $code)->firstOrFail();
+    
+    // Find the original transaction
+    $originalTransaction = $transaction;
+    if ($transaction->is_extension) {
+        if ($transaction->parent_transaction_id && $transaction->parent_transaction_id !== $transaction->id) {
+            $originalTransaction = Transaction::find($transaction->parent_transaction_id);
+        }
+        
+        // If parent not found, search for original
+        if (!$originalTransaction) {
+            $originalTransaction = Transaction::where('id', '!=', $transaction->id)
+                ->where('boarding_house_id', $transaction->boarding_house_id)
+                ->where('room_id', $transaction->room_id)
+                ->where('user_id', $transaction->user_id)
+                ->where('is_extension', false)
+                ->orderBy('created_at', 'asc')
+                ->first();
+        }
+    }
+    
+    // Get room with price
+    $room = $originalTransaction->room;
+    
+    return view('pages.booking.extend', [
+        'transaction' => $transaction,
+        'originalTransaction' => $originalTransaction,
+        'room' => $room,
+        'roomPrice' => $room->price_per_month,
+    ]);
+}
+```
+
+B. Add processExtension() method untuk handle extension submission:
+
+```php
+public function processExtension(Request $request, $code)
+{
+    $transaction = Transaction::where('code', $code)->firstOrFail();
+    
+    // Validate
+    $validated = $request->validate([
+        'duration' => 'required|integer|min:1|max:12',
+        'payment_method' => 'required|in:down_payment,full_payment',
+    ]);
+    
+    // Find original transaction
+    $originalTransaction = $transaction;
+    if ($transaction->is_extension) {
+        if ($transaction->parent_transaction_id && $transaction->parent_transaction_id !== $transaction->id) {
+            $originalTransaction = Transaction::find($transaction->parent_transaction_id);
+        }
+        
+        if (!$originalTransaction) {
+            $originalTransaction = Transaction::where('id', '!=', $transaction->id)
+                ->where('boarding_house_id', $transaction->boarding_house_id)
+                ->where('room_id', $transaction->room_id)
+                ->where('user_id', $transaction->user_id)
+                ->where('is_extension', false)
+                ->orderBy('created_at', 'asc')
+                ->first();
+        }
+    }
+    
+    // Calculate end date from current transaction
+    $currentEndDate = \Carbon\Carbon::parse($transaction->start_date)
+        ->addMonths($transaction->duration);
+    
+    // Store extension data in session
+    session([
+        'extension_data' => [
+            'parent_transaction_id' => $originalTransaction->id,
+            'duration' => $validated['duration'],
+            'payment_method' => $validated['payment_method'],
+            'start_date' => $currentEndDate->format('Y-m-d'),
+        ],
+        'skip_room_availability' => true,
+    ]);
+    
+    // Clear old extension transaction code
+    session()->forget('extension_transaction_code');
+    
+    // Redirect to checkout with parent transaction
+    return redirect()->route('checkout.index', [
+        'transaction_code' => $originalTransaction->code,
+    ]);
+}
+```
+
+C. Add completePayment() method untuk handle payment completion:
+
+```php
+public function completePayment($code)
+{
+    $transaction = Transaction::where('code', $code)->firstOrFail();
+    
+    // Only allow completion for down payment transactions
+    if ($transaction->payment_method !== 'down_payment') {
+        return redirect()->back()->with('error', 'Only down payment transactions can be completed');
+    }
+    
+    // Calculate remaining amount (70%)
+    $totalAmount = $transaction->total_amount;
+    $downPaymentAmount = $totalAmount * 0.3;
+    $remainingAmount = $totalAmount - $downPaymentAmount;
+    
+    // Store completion payment data in session
+    session([
+        'completion_payment' => [
+            'transaction_id' => $transaction->id,
+            'amount' => $remainingAmount,
+        ],
+        'skip_room_availability' => true,
+    ]);
+    
+    // Generate unique order_id for completion payment
+    $completionOrderId = 'COMPLETION-' . $transaction->code . '-' . time();
+    
+    // Store order_id mapping
+    session([
+        'completion_order_id_mapping' => [
+            $completionOrderId => $transaction->code,
+        ],
+    ]);
+    
+    // Redirect to payment method with completion data
+    return redirect()->route('payment.method', [
+        'order_id' => $completionOrderId,
+    ]);
+}
+```
+
+D. Update success() method untuk handle completion payments:
+
+```php
+public function success(Request $request)
+{
+    $orderId = $request->query('order_id');
+    
+    // Check if this is a completion payment
+    $completionMapping = session('completion_order_id_mapping', []);
+    if (isset($completionMapping[$orderId])) {
+        $originalCode = $completionMapping[$orderId];
+        $transaction = Transaction::where('code', $originalCode)->firstOrFail();
+        
+        // Update transaction to full payment
+        $transaction->update([
+            'payment_method' => 'full_payment',
+            'payment_status' => 'success',
+            'parent_transaction_id' => $transaction->id, // Mark as completion payment
+        ]);
+        
+        // Clear completion session data
+        session()->forget(['completion_payment', 'completion_order_id_mapping', 'skip_room_availability']);
+        
+        return redirect()->route('booking.detail', ['code' => $transaction->code])
+            ->with('success', 'Payment completed successfully');
+    }
+    
+    // Handle normal payment success
+    // ... existing code
+}
+```
+
+E. Update checkout logic untuk handle deferred extensions:
+
+```php
+public function checkout(Request $request, $transaction_code = null)
+{
+    // Check for extension data in session
+    $extensionData = session('extension_data');
+    
+    if ($extensionData) {
+        // Use parent transaction for checkout
+        $parentTransaction = Transaction::find($extensionData['parent_transaction_id']);
+        $transaction = $parentTransaction;
+        $transaction_code = $parentTransaction->code;
+    }
+    
+    // ... existing checkout logic
+}
+```
+
+Penjelasan:
+- extend(): Pass room price data ke view
+- processExtension(): Handle extension submission, store data di session
+- completePayment(): Handle payment completion untuk down payment
+- success(): Handle completion payment success
+- checkout(): Handle deferred extension creation
+
+================================================================================
+STEP 4: UPDATE EXTEND BLADE VIEW
+================================================================================
+
+File: resources/views/pages/booking/extend.blade.php
+
+Update dengan checkout-style layout:
+
+```blade
+@extends('layouts.app')
+
+@section('title', 'Extend Booking')
+
+@section('content')
+<div class="min-h-screen bg-gray-50 pb-24">
+    <!-- Boarding House Info -->
+    <div class="mx-5 mt-5 flex flex-col gap-4 rounded-[30px] bg-white p-5">
+        <div class="flex items-center gap-3">
+            <img src="{{ asset('assets/images/icons/home.svg') }}" class="flex h-6 w-6 shrink-0" alt="icon">
+            <p class="text-ngekos-grey">Boarding House</p>
+        </div>
+        <p class="font-semibold">{{ $transaction->boardingHouse->name }}</p>
+        <p class="text-sm text-gray-500">{{ $transaction->boardingHouse->address }}</p>
+    </div>
+
+    <!-- Room Details -->
+    <div class="mx-5 mt-5 flex flex-col gap-4 rounded-[30px] bg-white p-5">
+        <div class="flex items-center gap-3">
+            <img src="{{ asset('assets/images/icons/room.svg') }}" class="flex h-6 w-6 shrink-0" alt="icon">
+            <p class="text-ngekos-grey">Room</p>
+        </div>
+        <p class="font-semibold">{{ $transaction->room->name }}</p>
+        <p class="text-sm text-gray-500">{{ $transaction->room->type }}</p>
+    </div>
+
+    <!-- Duration Selection -->
+    <div class="mx-5 mt-5 flex flex-col gap-4 rounded-[30px] bg-white p-5">
+        <p class="font-semibold">Duration</p>
+        <div class="flex items-center gap-3">
+            <button type="button" id="decreaseDuration" class="flex h-10 w-10 items-center justify-center rounded-full bg-gray-200 text-xl font-bold">-</button>
+            <input type="number" id="duration" name="duration" value="1" min="1" max="12" class="w-20 text-center text-2xl font-bold" readonly>
+            <button type="button" id="increaseDuration" class="flex h-10 w-10 items-center justify-center rounded-full bg-gray-200 text-xl font-bold">+</button>
+        </div>
+        <p class="text-sm text-gray-500">Months</p>
+    </div>
+
+    <!-- Payment Method Selection -->
+    <div class="mx-5 mt-5 flex flex-col gap-4 rounded-[30px] bg-white p-5">
+        <p class="font-semibold">Payment Method</p>
+        <div class="flex gap-3">
+            <button type="button" id="downPaymentTab" class="flex-1 rounded-2xl border-2 border-ngekos-blue bg-ngekos-blue p-4 text-center font-semibold text-white transition-all">
+                Down Payment (30%)
+            </button>
+            <button type="button" id="fullPaymentTab" class="flex-1 rounded-2xl border-2 border-gray-300 bg-white p-4 text-center font-semibold text-gray-500 transition-all">
+                Full Payment (100%)
+            </button>
+        </div>
+    </div>
+
+    <!-- Price Calculation -->
+    <div class="mx-5 mt-5 flex flex-col gap-4 rounded-[30px] bg-white p-5">
+        <p class="font-semibold">Price Details</p>
+        <div class="flex items-center justify-between">
+            <p class="text-ngekos-grey">Sub Total</p>
+            <p class="font-semibold" id="subtotal">${{ number_format($roomPrice, 2) }}</p>
+        </div>
+        <div class="flex items-center justify-between">
+            <p class="text-ngekos-grey">Admin Fee (2%)</p>
+            <p class="font-semibold" id="adminFee">${{ number_format($roomPrice * 0.02, 2) }}</p>
+        </div>
+        <div class="flex items-center justify-between">
+            <p class="text-ngekos-grey">Total</p>
+            <p class="font-semibold" id="total">${{ number_format($roomPrice * 1.02, 2) }}</p>
+        </div>
+        @if ($transaction->payment_method === 'down_payment')
+            <div class="flex items-center justify-between">
+                <p class="text-ngekos-grey">Down Payment (30%)</p>
+                <p class="font-semibold" id="downPayment">${{ number_format($roomPrice * 1.02 * 0.3, 2) }}</p>
+            </div>
+        @endif
+    </div>
+
+    <!-- Bottom Navigation -->
+    <div class="fixed bottom-0 left-0 right-0 bg-white p-5 shadow-lg">
+        <div class="flex items-center justify-between">
+            <div>
+                <p class="text-sm text-gray-500">Total Amount</p>
+                <p class="text-2xl font-bold" id="grandTotal">${{ number_format($roomPrice * 1.02 * 0.3, 2) }}</p>
+            </div>
+            <form method="POST" action="{{ route('booking.process-extension', $transaction->code) }}">
+                @csrf
+                <input type="hidden" name="duration" id="durationInput" value="1">
+                <input type="hidden" name="payment_method" id="paymentMethodInput" value="down_payment">
+                <button type="submit" class="rounded-full bg-ngekos-blue px-8 py-3 font-semibold text-white">
+                    Proceed to Payment
+                </button>
+            </form>
+        </div>
+    </div>
+</div>
+
+<script src="{{ asset('js/extend.js') }}"></script>
+@endsection
+```
+
+Penjelasan:
+- Layout checkout-style dengan sections yang jelas
+- Duration selection dengan +/- buttons
+- Payment method tabs (Down Payment/Full Payment)
+- Dynamic price calculation
+- Bottom navigation dengan total dan button
+
+================================================================================
+STEP 5: CREATE EXTEND.JS FILE
+================================================================================
+
+File: public/js/extend.js
+
+```javascript
+document.addEventListener('DOMContentLoaded', function() {
+    const roomPrice = parseFloat(document.querySelector('[data-room-price]')?.dataset.roomPrice || 0);
+    
+    // Duration controls
+    const durationInput = document.getElementById('duration');
+    const durationHidden = document.getElementById('durationInput');
+    const decreaseBtn = document.getElementById('decreaseDuration');
+    const increaseBtn = document.getElementById('increaseDuration');
+    
+    // Payment method tabs
+    const downPaymentTab = document.getElementById('downPaymentTab');
+    const fullPaymentTab = document.getElementById('fullPaymentTab');
+    const paymentMethodInput = document.getElementById('paymentMethodInput');
+    
+    // Price elements
+    const subtotalEl = document.getElementById('subtotal');
+    const adminFeeEl = document.getElementById('adminFee');
+    const totalEl = document.getElementById('total');
+    const downPaymentEl = document.getElementById('downPayment');
+    const grandTotalEl = document.getElementById('grandTotal');
+    
+    let currentPaymentMethod = 'down_payment';
+    let currentDuration = 1;
+    
+    // Update prices
+    function updatePrices() {
+        const subtotal = roomPrice * currentDuration;
+        const adminFee = subtotal * 0.02;
+        const total = subtotal + adminFee;
+        const downPayment = total * 0.3;
+        
+        subtotalEl.textContent = '$' + subtotal.toFixed(2);
+        adminFeeEl.textContent = '$' + adminFee.toFixed(2);
+        totalEl.textContent = '$' + total.toFixed(2);
+        
+        if (downPaymentEl) {
+            downPaymentEl.textContent = '$' + downPayment.toFixed(2);
+        }
+        
+        if (currentPaymentMethod === 'down_payment') {
+            grandTotalEl.textContent = '$' + downPayment.toFixed(2);
+        } else {
+            grandTotalEl.textContent = '$' + total.toFixed(2);
+        }
+    }
+    
+    // Duration controls
+    decreaseBtn.addEventListener('click', function() {
+        if (currentDuration > 1) {
+            currentDuration--;
+            durationInput.value = currentDuration;
+            durationHidden.value = currentDuration;
+            updatePrices();
+        }
+    });
+    
+    increaseBtn.addEventListener('click', function() {
+        if (currentDuration < 12) {
+            currentDuration++;
+            durationInput.value = currentDuration;
+            durationHidden.value = currentDuration;
+            updatePrices();
+        }
+    });
+    
+    // Payment method tabs
+    downPaymentTab.addEventListener('click', function() {
+        currentPaymentMethod = 'down_payment';
+        paymentMethodInput.value = 'down_payment';
+        
+        downPaymentTab.classList.add('border-ngekos-blue', 'bg-ngekos-blue', 'text-white');
+        downPaymentTab.classList.remove('border-gray-300', 'bg-white', 'text-gray-500');
+        
+        fullPaymentTab.classList.remove('border-ngekos-blue', 'bg-ngekos-blue', 'text-white');
+        fullPaymentTab.classList.add('border-gray-300', 'bg-white', 'text-gray-500');
+        
+        updatePrices();
+    });
+    
+    fullPaymentTab.addEventListener('click', function() {
+        currentPaymentMethod = 'full_payment';
+        paymentMethodInput.value = 'full_payment';
+        
+        fullPaymentTab.classList.add('border-ngekos-blue', 'bg-ngekos-blue', 'text-white');
+        fullPaymentTab.classList.remove('border-gray-300', 'bg-white', 'text-gray-500');
+        
+        downPaymentTab.classList.remove('border-ngekos-blue', 'bg-ngekos-blue', 'text-white');
+        downPaymentTab.classList.add('border-gray-300', 'bg-white', 'text-gray-500');
+        
+        updatePrices();
+    });
+    
+    // Initial price update
+    updatePrices();
+});
+```
+
+Penjelasan:
+- Dynamic price calculation berdasarkan duration dan payment method
+- Duration controls dengan min/max validation
+- Payment method tab switching
+- Real-time price updates
+
+================================================================================
+STEP 6: UPDATE DETAIL BLADE VIEW
+================================================================================
+
+File: resources/views/pages/booking/detail.blade.php
+
+Update untuk menampilkan original dan extension bookings secara terpisah:
+
+```blade
+@php
+    // Initialize variables
+    $originalTransaction = null;
+    $extensions = collect();
+    $currentExtension = null;
+
+    // Get the original transaction (parent) and all extensions
+    if ($transaction->is_extension) {
+        // For extension transactions, find the original transaction
+        if ($transaction->parent_transaction_id && $transaction->parent_transaction_id !== $transaction->id) {
+            $originalTransaction = \App\Models\Transaction::find($transaction->parent_transaction_id);
+        }
+
+        // If parent not found or is self, find the original by searching
+        if (! $originalTransaction) {
+            $originalTransaction = \App\Models\Transaction::where('id', '!=', $transaction->id)
+                ->where('boarding_house_id', $transaction->boarding_house_id)
+                ->where('room_id', $transaction->room_id)
+                ->where('user_id', $transaction->user_id)
+                ->where('is_extension', false)
+                ->orderBy('created_at', 'asc')
+                ->first();
+        }
+
+        // Get all extensions for the original transaction
+        $extensions = $originalTransaction ?
+            \App\Models\Transaction::where('parent_transaction_id', $originalTransaction->id)->where('is_extension', true)->get() :
+            collect();
+
+        // Current extension being viewed
+        $currentExtension = $transaction;
+    } else {
+        // For original transactions (including completion payments)
+        $originalTransaction = $transaction;
+        $extensions = \App\Models\Transaction::where('parent_transaction_id', $transaction->id)->where('is_extension', true)->get();
+        $currentExtension = null;
+    }
+@endphp
+
+<!-- When viewing extension -->
+@if ($transaction->is_extension && $originalTransaction)
+    <!-- Original Booking Section -->
+    <div class="accordion group mx-5 mt-5 flex flex-col overflow-hidden rounded-[30px] bg-[#F5F6F8] p-5">
+        <label class="relative flex items-center justify-between">
+            <p class="text-lg font-semibold">Original Booking</p>
+            <img src="assets/images/icons/arrow-up.svg" class="flex h-[28px] w-[28px] shrink-0 transition-all duration-300 group-has-[:checked]:rotate-180" alt="icon">
+            <input type="checkbox" class="absolute hidden">
+        </label>
+        <div class="flex flex-col gap-4 pt-[22px]">
+            <!-- Booking details -->
+            <div class="flex items-center justify-between">
+                <div class="flex items-center gap-3">
+                    <img src="assets/images/icons/calendar.svg" class="flex h-6 w-6 shrink-0" alt="icon">
+                    <p class="text-ngekos-grey">Booking ID</p>
+                </div>
+                <p class="font-semibold">{{ $originalTransaction->code }}</p>
+            </div>
+            <!-- Duration, Started At, Ended At -->
+            
+            <!-- Payment Details -->
+            @php
+                $subtotal = $originalTransaction->room->price_per_month * $originalTransaction->duration;
+                $adminFee = $subtotal * 0.02;
+                $total = $subtotal + $adminFee;
+                $downPayment = $total * 0.3;
+
+                $currencyService = app(\App\Services\CurrencyService::class);
+                $subtotalUsd = $currencyService->convertToUsdNormalized($subtotal);
+                $adminFeeUsd = $currencyService->convertToUsdNormalized($adminFee);
+                $totalUsd = $currencyService->convertToUsdNormalized($total);
+                $downPaymentUsd = $currencyService->convertToUsdNormalized($downPayment);
+            @endphp
+            
+            <div class="mt-4 border-t border-gray-300 pt-4">
+                <p class="mb-3 font-semibold">Payment</p>
+                <!-- Payment method, subtotal, admin fee, down payment, remaining, grand total, status -->
+            </div>
+        </div>
+    </div>
+
+    <!-- Other Extensions Loop -->
+    @if ($extensions->count() > 0 && $currentExtension)
+        @foreach ($extensions as $extension)
+            @if ($extension->id !== $currentExtension->id)
+                <div class="accordion group mx-5 mt-5 flex flex-col overflow-hidden rounded-[30px] bg-[#F5F6F8] p-5">
+                    <label class="relative flex items-center justify-between">
+                        <p class="text-lg font-semibold">Extension #{{ $loop->iteration }}</p>
+                        <!-- Booking and payment details -->
+                    </label>
+                </div>
+            @endif
+        @endforeach
+    @endif
+
+    <!-- Current Extension Section -->
+    @if ($currentExtension)
+        <div class="accordion group mx-5 mt-5 flex flex-col overflow-hidden rounded-[30px] bg-[#F5F6F8] p-5">
+            <label class="relative flex items-center justify-between">
+                <p class="text-lg font-semibold">Extension Booking (Current)</p>
+                <!-- Booking and payment details -->
+            </label>
+        </div>
+    @endif
+@else
+    <!-- When viewing original booking -->
+    <div class="accordion group mx-5 mt-5 flex flex-col overflow-hidden rounded-[30px] bg-[#F5F6F8] p-5">
+        <label class="relative flex items-center justify-between">
+            <p class="text-lg font-semibold">Booking</p>
+            <!-- Booking and payment details -->
+        </label>
+    </div>
+
+    <!-- All Extensions Loop -->
+    @if ($extensions->count() > 0)
+        @foreach ($extensions as $extension)
+            <div class="accordion group mx-5 mt-5 flex flex-col overflow-hidden rounded-[30px] bg-[#F5F6F8] p-5">
+                <label class="relative flex items-center justify-between">
+                    <p class="text-lg font-semibold">Extension #{{ $loop->iteration }}</p>
+                    <!-- Booking and payment details -->
+                </label>
+            </div>
+        @endforeach
+    @endif
+@endif
+
+<!-- Complete Payment Button (for down payment transactions) -->
+@if ($transaction->payment_method === 'down_payment' && $transaction->payment_status === 'success')
+    <a href="{{ route('booking.complete-payment', $transaction->code) }}" class="rounded-full bg-green-500 px-6 py-3 font-semibold text-white">
+        Complete Payment
+    </a>
+@endif
+```
+
+Penjelasan:
+- Logic untuk memisahkan original dan extension transactions
+- Payment details embedded di setiap booking section
+- Null checks untuk mencegah undefined variable errors
+- Complete payment button untuk down payment transactions
+
+================================================================================
+STEP 7: UPDATE FILAMENT TRANSACTION RESOURCE
+================================================================================
+
+File: app/Filament/Resources/Transactions/TransactionResource.php
+
+Update untuk menampilkan badges dan additional columns:
+
+```php
+public static function table(Table $table): Table
+{
+    return $table
+        ->columns([
+            // ... existing columns
+            
+            TextColumn::make('transaction_type')
+                ->label('Type')
+                ->badge()
+                ->formatStateUsing(function ($record) {
+                    if ($record->parent_transaction_id === $record->id) {
+                        return 'Payment Completion';
+                    }
+                    if ($record->is_extension) {
+                        return 'Extension';
+                    }
+                    return 'Original';
+                })
+                ->colors([
+                    'warning' => 'Extension',
+                    'danger' => 'Payment Completion',
+                    'success' => 'Original',
+                ]),
+            
+            TextColumn::make('start_date')->date()->sortable(),
+            TextColumn::make('duration')->label('Duration (months)')->numeric()->sortable(),
+            TextColumn::make('final_end_date')->label('End Date')->date()->sortable(),
+            
+            TextColumn::make('total_amount')
+                ->numeric()
+                ->formatStateUsing(function ($state, $record) {
+                    $amount = $record->payment_method === 'down_payment'
+                        ? $state * 0.3
+                        : $state;
+                    return '$' . number_format($amount, 2, '.', ',');
+                })
+                ->sortable(),
+            
+            TextColumn::make('is_extension')
+                ->label('Extension')
+                ->badge()
+                ->formatStateUsing(fn ($state): string => $state ? 'Yes' : 'No')
+                ->colors([
+                    'warning' => true,
+                    'gray' => false,
+                ]),
+        ])
+        // ... existing filters and actions
+}
+```
+
+Penjelasan:
+- Transaction type badge (Original/Extension/Payment Completion)
+- End date column
+- Formatted total amount
+- Extension badge
+
+================================================================================
+STEP 8: UPDATE ROUTES
+================================================================================
+
+File: routes/web.php
+
+Tambahkan routes berikut:
+
+```php
+use App\Http\Controllers\BookingController;
+
+// Extension booking routes
+Route::get('/booking/extend/{code}', [BookingController::class, 'extend'])->name('booking.extend');
+Route::post('/booking/extend/{code}', [BookingController::class, 'processExtension'])->name('booking.process-extension');
+
+// Payment completion route
+Route::get('/booking/complete-payment/{code}', [BookingController::class, 'completePayment'])->name('booking.complete-payment');
+```
+
+Penjelasan:
+- booking.extend: Menampilkan form extension
+- booking.process-extension: Process extension submission
+- booking.complete-payment: Handle payment completion
+
+================================================================================
+STEP 9: UPDATE PAYMENT METHOD
+================================================================================
+
+File: app/Http/Controllers/PaymentController.php
+
+Update untuk handle extension transactions:
+
+```php
+public function processPayment(Request $request, $order_id)
+{
+    // Check for extension data in session
+    $extensionData = session('extension_data');
+    
+    if ($extensionData) {
+        // Auto-approve extension transactions
+        $transaction = Transaction::create([
+            'code' => 'TRX' . strtoupper(substr(uniqid(), -8)),
+            'parent_transaction_id' => $extensionData['parent_transaction_id'],
+            'is_extension' => true,
+            'duration' => $extensionData['duration'],
+            'start_date' => $extensionData['start_date'],
+            'payment_method' => $extensionData['payment_method'],
+            'payment_status' => 'success',
+            'total_amount' => $request->amount,
+            // ... other fields
+        ]);
+        
+        // Clear extension session data
+        session()->forget(['extension_data', 'skip_room_availability', 'extension_transaction_code']);
+        
+        return redirect()->route('booking.detail', ['code' => $transaction->code]);
+    }
+    
+    // Handle normal payment
+    // ... existing code
+}
+```
+
+Penjelasan:
+- Auto-approve extension transactions
+- Create extension transaction setelah payment success
+- Clear session flags
+
+================================================================================
+STEP 10: TESTING
+================================================================================
+
+Test scenarios:
+
+1. **Original Booking with Down Payment**
+   - Create new booking dengan down payment
+   - Verify "Complete Payment" button muncul
+   - Complete payment dan verify status berubah ke full payment
+
+2. **Extension Booking**
+   - Extend booking dengan full payment
+   - Verify extension transaction created
+   - Verify payment details displayed correctly
+
+3. **Multiple Extensions**
+   - Extend booking multiple times
+   - Verify semua extensions displayed separately
+   - Verify payment details untuk setiap extension
+
+4. **Booking Detail View**
+   - View original booking dan verify semua extensions displayed
+   - View extension dan verify original dan other extensions displayed
+   - Verify payment details embedded di setiap section
+
+5. **Filament Admin Panel**
+   - Verify transaction type badges displayed correctly
+   - Verify end date calculated correctly
+   - Verify total duration excludes completion payments
+
+================================================================================
+SUMMARY
+================================================================================
+
+Sistem extension booking yang diimplementasikan mencakup:
+
+1. **Database**: parent_transaction_id dan is_extension fields
+2. **Model**: Relationships, computed properties, dan hooks
+3. **Controller**: Extension logic, payment completion, session management
+4. **Views**: Checkout-style layout, separated booking/payment display
+5. **JavaScript**: Dynamic price calculation
+6. **Admin Panel**: Transaction type badges dan additional columns
+7. **Routes**: Extension dan payment completion routes
+8. **Payment**: Auto-approval untuk extensions
+
+Key features:
+- Flat structure untuk extensions (semua point ke original)
+- Separate payment display untuk setiap booking
+- Payment completion untuk down payment transactions
+- Deferred extension creation setelah payment success
+- Room availability sync skipped untuk extensions
+- Unique order_id untuk completion payments
+
+================================================================================
+END OF TUTORIAL
+================================================================================

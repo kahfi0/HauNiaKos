@@ -1,0 +1,77 @@
+TUTORIAL INSTALASI PROJECT LARAVEL
+====================================
+
+I. PERSYARATAN SISTEM
+---------------------
+- PHP 8.3 atau lebih tinggi
+- Composer (dependency manager PHP)
+- Node.js & NPM (untuk frontend assets)
+- Git
+
+
+II. LANGKAH INSTALASI SETELAH CLONE
+-----------------------------------
+
+1. Clone repository
+   git clone <url-repository>
+   cd nama-project
+
+2. Install dependencies PHP
+   composer install
+
+3. Install dependencies Node.js
+   npm install
+
+4. Generate application key
+   php artisan key:generate
+
+5. Setup database
+   php artisan migrate
+
+6. Create storage link
+   php artisan storage:link
+
+7. Build assets frontend
+   npm run build
+
+8. Jalankan server
+   php artisan serve
+
+   Project akan berjalan di http://localhost:8000
+
+
+III. CATATAN TAMBAHAN
+---------------------
+- File .env sudah ada di project. Jika ingin reset ke default:
+  cp .env.example .env
+
+- Database menggunakan SQLite secara default (file database/database.sqlite akan dibuat otomatis)
+
+
+IV. MENJALANKAN PROJECT
+------------------------
+Untuk menjalankan project dalam mode development (server + queue + vite):
+  composer run dev
+
+Atau jalankan secara terpisah:
+  php artisan serve
+  npm run dev
+
+
+V. STRUKTUR PROJECT UTAMA
+-------------------------
+- app/          - Source code aplikasi
+- config/       - Konfigurasi Laravel
+- database/     - Database migrations dan seeders
+- resources/    - Views dan assets frontend
+- routes/       - Routing aplikasi
+- public/       - File publik dan entry point
+- storage/      - File storage (logs, uploads, dll)
+
+
+VI. INFORMASI PROJECT
+---------------------
+Framework: Laravel 13
+Admin Panel: Filament 5
+Payment Gateway: Midtrans
+Auth: Laravel Sanctum
