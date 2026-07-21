@@ -1,0 +1,63 @@
+================================================================================
+DAFTAR FILE YANG PERLU DIEDIT UNTUK EXTENSION BOOKING
+================================================================================
+
+Berikut adalah daftar semua file yang perlu dimodifikasi sesuai tutorial:
+
+1. database/migrations/xxxx_xx_xx_add_extension_fields_to_transactions_table.php
+   - Migration untuk menambahkan kolom parent_transaction_id dan is_extension
+
+2. app/Models/Transaction.php
+   - Model Transaction dengan relationship dan computed properties
+   - Methods: getTotalDurationAttribute(), getCanBeExtendedAttribute(), getFinalEndDateAttribute()
+
+3. app/Http/Controllers/BookingController.php
+   - Methods: extend(), processExtension(), completePayment(), success(), checkout()
+
+4. resources/views/pages/booking/extend.blade.php
+   - View untuk form extension booking dengan checkout-style layout
+
+5. public/js/extend.js
+   - JavaScript untuk dynamic price calculation dan form controls
+
+6. resources/views/pages/booking/detail.blade.php
+   - View untuk menampilkan detail booking dengan original dan extension sections
+
+7. app/Filament/Resources/Transactions/TransactionsResource.php
+   - Resource untuk Filament admin panel
+
+8. app/Filament/Resources/Transactions/Tables/TransactionsTable.php
+   - Table configuration untuk menampilkan transaction type badges dan end date
+
+9. routes/web.php
+   - Routes untuk extension booking dan payment completion
+
+10. app/Http/Controllers/PaymentController.php
+    - Controller untuk handle payment processing untuk extensions
+
+================================================================================
+URUTAN PEMBUATAN/EDITING
+================================================================================
+
+1. Buat migration file (Step 1)
+2. Run migration: php artisan migrate
+3. Edit Transaction model (Step 2)
+4. Edit BookingController (Step 3)
+5. Edit extend.blade.php (Step 4)
+6. Buat extend.js (Step 5)
+7. Edit detail.blade.php (Step 6)
+8. Edit TransactionsResource.php (Step 7)
+9. Edit TransactionsTable.php (Step 7 - tambahan)
+10. Edit routes/web.php (Step 8)
+11. Edit PaymentController.php (Step 9)
+
+================================================================================
+CATATAN
+================================================================================
+
+- Pastikan backup file sebelum mengedit
+- Test setiap step setelah selesai
+- Extension booking hanya bisa untuk full payment transactions
+- End date di Filament sekarang menampilkan:
+  * Original booking: end date awal booking
+  * Extension booking: end date extension

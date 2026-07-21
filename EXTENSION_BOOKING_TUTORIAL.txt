@@ -138,6 +138,19 @@ protected static function booted()
         }
     });
 }
+
+// Get end date for display in Filament
+public function getFinalEndDateAttribute()
+{
+    // If this is an extension, return its own end date
+    if ($this->is_extension) {
+        return $this->getEndDateAttribute();
+    }
+    
+    // If this is an original booking, return its own end date (not including extensions)
+    // This ensures the owner sees the original booking period
+    return $this->getEndDateAttribute();
+}
 ```
 
 Penjelasan:
@@ -146,6 +159,7 @@ Penjelasan:
 - getTotalDurationAttribute(): Hitung total duration (exclude completion payments)
 - getCanBeExtendedAttribute(): Cek apakah transaction bisa di-extend
 - booted(): Hook untuk skip room availability sync untuk extensions
+- getFinalEndDateAttribute(): Menghitung end date untuk display di Filament - Original booking menampilkan end date awal, Extension menampilkan end date extension
 
 ================================================================================
 STEP 3: UPDATE BOOKING CONTROLLER

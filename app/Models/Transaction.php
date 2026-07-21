@@ -191,21 +191,13 @@ class Transaction extends Model
 
     public function getFinalEndDateAttribute()
     {
-        // If this is an extension, return its end date
+        // If this is an extension, return its own end date
         if ($this->is_extension) {
             return $this->getEndDateAttribute();
         }
         
-        // If this has extensions, return the end date of the last extension
-        $lastExtension = Transaction::where('parent_transaction_id', $this->id)
-            ->orderBy('created_at', 'desc')
-            ->first();
-        
-        if ($lastExtension) {
-            return $lastExtension->getEndDateAttribute();
-        }
-        
-        // Return current end date if no extensions
+        // If this is an original booking, return its own end date (not including extensions)
+        // This ensures the owner sees the original booking period
         return $this->getEndDateAttribute();
     }
 
